@@ -37,6 +37,7 @@ struct LaunchConfig<T> {
     port:           Port,
     instance_count: InstanceCount,
     env:            Option<HashMap<String, String>>,
+    binary_path:    Option<String>,
     _phantom:       PhantomData<T>,
 }
 
@@ -49,6 +50,7 @@ impl<T> LaunchConfig<T> {
         port: Port,
         instance_count: InstanceCount,
         env: Option<HashMap<String, String>>,
+        binary_path: Option<String>,
     ) -> Self {
         Self {
             target_name,
@@ -57,6 +59,7 @@ impl<T> LaunchConfig<T> {
             port,
             instance_count,
             env,
+            binary_path,
             _phantom: PhantomData,
         }
     }
@@ -121,6 +124,7 @@ pub struct LaunchParams {
     pub port:           Port,
     pub instance_count: InstanceCount,
     pub env:            Option<HashMap<String, String>>,
+    pub binary_path:    Option<String>,
 }
 
 /// Trait for converting typed parameters to `LaunchParams`
@@ -164,9 +168,16 @@ trait LaunchConfigTrait: Clone {
     /// Get any extra log info specific to this target type
     fn extra_log_info(&self, target: &BevyTarget) -> Option<String>;
 
+    /// Get the direct binary path, if provided
+    fn binary_path(&self) -> Option<&str>;
+
     /// Ensure the target is built, blocking until compilation completes if needed
     /// Returns the build state indicating whether it was fresh, rebuilt, or not found
     fn ensure_built(&self, target: &BevyTarget) -> Result<BuildState> {
+        // Skip build if using direct binary path
+        if self.binary_path().is_some() {
+            return Ok(BuildState::Fresh);
+        }
         if Self::TARGET_TYPE == TargetType::App {
             match check_target_freshness(target, self.profile()) {
                 FreshnessCheckResult::Fresh => return Ok(BuildState::Fresh),
@@ -724,6 +735,52 @@ fn launch_target<T: LaunchConfigTrait>(
     // Log additional debug info
     debug!("Environment variable: BRP_EXTRAS_PORT={}", config.port());
 
+    // SHORT-CIRCUIT: If binary_path is provided, skip discovery and build
+    if let Some(bin_path) = config.binary_path() {
+        let binary = PathBuf::from(bin_path);
+        if !binary.exists() {
+            return Err(Error::FileOrPathNotFound(
+                format!("Binary not found at: {}", binary.display()),
+            )
+            .into());
+        }
+
+        debug!("Using direct binary path: {}", binary.display());
+
+        // Create a synthetic BevyTarget for the direct binary
+        let workspace_root = binary
+            .parent()
+            .and_then(|p| p.parent()) // target/debug -> target -> workspace
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let target = BevyTarget {
+            name:          config.target_name().to_string(),
+            package_name:  config.target_name().to_string(),
+            manifest_path: workspace_root.join("Cargo.toml"),
+            workspace_root,
+            relative_path: PathBuf::from(bin_path),
+            target_type:   T::TARGET_TYPE,
+        };
+
+        let instance_count = *config.instance_count();
+        let base_port = *config.port();
+        validate_port_range(base_port, instance_count)?;
+
+        let (all_pids, all_log_files, all_ports) =
+            launch_instances(config, &target, instance_count, base_port)?;
+
+        return Ok(build_launch_result(
+            all_pids,
+            all_log_files,
+            all_ports,
+            config,
+            &target,
+            launch_start,
+        ));
+    }
+
     // Find and validate the target
     let target =
         find_and_validate_target(config, search_paths).map_err(handle_target_discovery_error)?;
@@ -807,6 +864,7 @@ impl FromLaunchParams for LaunchConfig<App> {
             params.port,
             params.instance_count,
             params.env.clone(),
+            params.binary_path.clone(),
         )
     }
 }
@@ -827,14 +885,17 @@ impl LaunchConfigTrait for LaunchConfig<App> {
     fn set_port(&mut self, port: Port) { self.port = port; }
 
     fn build_command(&self, target: &BevyTarget) -> Command {
-        build_app_command(
-            &target.get_binary_path(self.profile()),
-            Some(self.port),
-            self.env.as_ref(),
-        )
+        let path = self
+            .binary_path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| target.get_binary_path(self.profile()));
+        build_app_command(&path, Some(self.port), self.env.as_ref())
     }
 
     fn extra_log_info(&self, _target: &BevyTarget) -> Option<String> { None }
+
+    fn binary_path(&self) -> Option<&str> { self.binary_path.as_deref() }
 }
 
 impl FromLaunchParams for LaunchConfig<Example> {
@@ -846,6 +907,7 @@ impl FromLaunchParams for LaunchConfig<Example> {
             params.port,
             params.instance_count,
             params.env.clone(),
+            params.binary_path.clone(),
         )
     }
 }
@@ -877,4 +939,6 @@ impl LaunchConfigTrait for LaunchConfig<Example> {
     fn extra_log_info(&self, target: &BevyTarget) -> Option<String> {
         Some(format!("Package: {}", target.package_name))
     }
+
+    fn binary_path(&self) -> Option<&str> { self.binary_path.as_deref() }
 }

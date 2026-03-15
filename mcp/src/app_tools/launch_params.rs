@@ -31,6 +31,11 @@ pub struct LaunchBevyBinaryParams {
     #[serde(default)]
     #[to_metadata(skip_if_none)]
     pub env:            Option<HashMap<String, String>>,
+    /// Direct path to a pre-built binary. When provided, skips cargo metadata
+    /// discovery and build steps — launches the binary directly.
+    #[serde(default)]
+    #[to_metadata(skip_if_none)]
+    pub binary_path:    Option<String>,
 }
 
 impl ToLaunchParams for LaunchBevyBinaryParams {
@@ -45,6 +50,7 @@ impl ToLaunchParams for LaunchBevyBinaryParams {
             port:           self.port,
             instance_count: self.instance_count,
             env:            self.env.clone(),
+            binary_path:    self.binary_path.clone(),
         }
     }
 }
